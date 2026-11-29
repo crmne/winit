@@ -163,6 +163,10 @@ pub struct ViewState {
 
     /// The state of the `Option` as `Alt`.
     option_as_alt: Cell<OptionAsAlt>,
+
+    /// The backing scale factor the application last received in `Resized`, so the one its
+    /// surface is configured for.
+    reported_scale_factor: Cell<f64>,
 }
 
 declare_class!(
@@ -229,6 +233,17 @@ declare_class!(
 
             // It's a workaround for https://github.com/rust-windowing/winit/issues/2640, don't replace with `self.window_id()`.
             if let Some(window) = self.ivars()._ns_window.load() {
+                if window.backingScaleFactor() as f64 != self.ivars().reported_scale_factor.get() {
+                    // The window moved to a screen with another scale factor, and the
+                    // application has not yet received the `ScaleFactorChanged` and `Resized`
+                    // events, which are queued. Its surface still matches the old backing
+                    // store. AppKit calls this synchronously while it relocates windows off a
+                    // removed display, and presenting the stale OpenGL surface there crashes
+                    // inside `-[NSOpenGLContext flushBuffer]`. Redraw once the events have
+                    // been delivered instead.
+                    self.ivars().app_delegate.queue_redraw(window.id());
+                    return;
+                }
                 self.ivars().app_delegate.handle_redraw(window.id());
             }
 
@@ -1011,6 +1026,7 @@ impl WinitView {
             accepts_first_mouse,
             _ns_window: WeakId::new(&window.retain()),
             option_as_alt: Cell::new(option_as_alt),
+            reported_scale_factor: Cell::new(window.backingScaleFactor() as f64),
         });
         let this: Retained<Self> = unsafe { msg_send_id![super(this), init] };
 
@@ -1045,6 +1061,10 @@ impl WinitView {
 
     fn scale_factor(&self) -> f64 {
         self.window().backingScaleFactor() as f64
+    }
+
+    pub(super) fn set_reported_scale_factor(&self, scale_factor: f64) {
+        self.ivars().reported_scale_factor.set(scale_factor);
     }
 
     fn is_ime_enabled(&self) -> bool {

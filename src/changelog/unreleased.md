@@ -55,6 +55,8 @@ changelog entry.
 - On Windows, fix runaway window growth when dragging across monitors with
   different DPI scale factors.
 - On macOS, show the accent picker when a letter key is held, and replace the typed letter with the choice.
+- On macOS, don't redraw synchronously from `drawRect:` while a scale factor change is still
+  queued, which crashed OpenGL applications when a display was unplugged.
 - On macOS, stop the accent picker from leaving the held letter in front of the choice when it marks that letter while open.
 - On macOS, let the next key press through after a click commits IME text.
 - On Wayland, bind outputs and seats announced at runtime only after a round trip, so one the
