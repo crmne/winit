@@ -61,3 +61,5 @@ changelog entry.
 - On macOS, let the next key press through after a click commits IME text.
 - On Wayland, bind outputs and seats announced at runtime only after a round trip, so one the
   compositor added and removed while the event loop was not running no longer closes the connection.
+- On Windows, keep a window within its minimum and maximum size when the system moves it, as
+  it does when the window's monitor is disconnected.
