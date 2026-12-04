@@ -32,8 +32,12 @@
 //! If there are no Winit windows, the event loop exits normally. In particular,
 //! `run_app_on_demand` can return so code after it and local destructors run.
 //! This does not intercept forced process termination or OS signals.
-//! AppKit's termination request is declined immediately; a system logout or
-//! shutdown attempt can therefore be cancelled while the application reviews it.
+//! AppKit's termination request is declined immediately, but a quit Apple
+//! Event (the Dock's Quit, `tell application "X" to quit`, a logout, restart or
+//! shut down) is not answered until the application decides: its sender reads
+//! success when the application exits, and "User canceled" (-128) only when the
+//! application declines with [`reply_to_quit_request`]. A logout therefore
+//! waits for the review rather than stopping at once.
 //! Multi-window applications receive separate close requests and remain
 //! responsible for coordinating a single application-wide decision if needed.
 //!
@@ -574,8 +578,36 @@ pub enum OptionAsAlt {
 /// request there cancels the close requests it would otherwise send to the
 /// next event loop's windows, so the application decides once.
 ///
+/// A request taken here that came as a quit Apple Event (the Dock's Quit,
+/// `tell application "X" to quit`, a logout) leaves its sender waiting for the
+/// application's answer: see [`reply_to_quit_request`].
+///
 /// Must be called on the main thread.
 #[cfg(feature = "macos-quit-as-close")]
 pub fn take_quit_request() -> bool {
     crate::platform_impl::take_quit_request()
+}
+
+/// Answers the Quit requests [`take_quit_request`] has reported: `true` when
+/// the application quits, `false` when it keeps running. Requires the
+/// `macos-quit-as-close` feature.
+///
+/// A Quit sent as an Apple Event (the Dock's Quit, `tell application "X" to
+/// quit`, a logout, restart or shut down) waits for this answer. Exiting the
+/// process answers success by itself, so an application that quits need not
+/// call this, though `true` tells the sender at once when quitting takes a
+/// while. An application that declines must call it with `false`: the sender
+/// then reads "User canceled" (-128), and a logout stops, as with any
+/// application that cancels it. Until then the sender waits, up to its own
+/// time limit.
+///
+/// A request the application never takes is answered with success when the
+/// event loop exits, as the application reviewed it through its windows' close
+/// requests. Requests from Command-Q or the application menu have no sender,
+/// and this does nothing for them.
+///
+/// Must be called on the main thread.
+#[cfg(feature = "macos-quit-as-close")]
+pub fn reply_to_quit_request(quit: bool) {
+    crate::platform_impl::reply_to_quit_request(quit)
 }
