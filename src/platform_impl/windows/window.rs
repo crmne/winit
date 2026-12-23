@@ -1200,6 +1200,7 @@ impl InitData<'_> {
 
         event_loop::WindowData {
             window_state: win.window_state.clone(),
+            touchpad: std::cell::RefCell::new(super::touchpad::Touchpad::new(win.window)),
             event_loop_runner: self.event_loop.runner_shared.clone(),
             key_event_builder: KeyEventBuilder::default(),
             _file_drop_handler: file_drop_handler,

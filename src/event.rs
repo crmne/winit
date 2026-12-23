@@ -272,7 +272,13 @@ pub enum WindowEvent {
     CursorLeft { device_id: DeviceId },
 
     /// A mouse wheel movement or touchpad scroll occurred.
-    MouseWheel { device_id: DeviceId, delta: MouseScrollDelta, phase: TouchPhase },
+    MouseWheel {
+        device_id: DeviceId,
+        delta: MouseScrollDelta,
+        phase: TouchPhase,
+        /// What is driving the scroll: a wheel, fingers on a touchpad, or system momentum.
+        source: ScrollSource,
+    },
 
     /// An mouse button press has been received.
     MouseInput { device_id: DeviceId, state: ElementState, button: MouseButton },
@@ -997,6 +1003,23 @@ pub enum MouseScrollDelta {
     PixelDelta(PhysicalPosition<f64>),
 }
 
+/// What is driving a [`WindowEvent::MouseWheel`] event.
+///
+/// This lets applications distinguish a physical wheel from touchpad motion and momentum.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[cfg_attr(feature = "serde", derive(Serialize, Deserialize))]
+#[non_exhaustive]
+pub enum ScrollSource {
+    /// The platform does not provide enough information to identify the source.
+    Unknown,
+    /// A physical wheel, usually on a mouse.
+    Wheel,
+    /// Fingers moving on a touchpad.
+    Finger,
+    /// The system continues a touchpad scroll after the fingers are lifted.
+    Momentum,
+}
+
 /// Handle to synchronously change the size of the window from the
 /// [`WindowEvent`].
 #[derive(Debug, Clone)]
@@ -1078,6 +1101,7 @@ mod tests {
                     device_id: did,
                     delta: event::MouseScrollDelta::LineDelta(0.0, 0.0),
                     phase: event::TouchPhase::Started,
+                    source: event::ScrollSource::Unknown,
                 });
                 with_window_event(MouseInput {
                     device_id: did,

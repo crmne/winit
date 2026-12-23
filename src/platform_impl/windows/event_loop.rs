@@ -2,7 +2,7 @@
 
 mod runner;
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::marker::PhantomData;
@@ -54,13 +54,14 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     WM_CAPTURECHANGED, WM_CLOSE, WM_CREATE, WM_DESTROY, WM_DPICHANGED, WM_ENTERSIZEMOVE,
     WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_IME_COMPOSITION, WM_IME_ENDCOMPOSITION,
     WM_IME_SETCONTEXT, WM_IME_STARTCOMPOSITION, WM_INPUT, WM_INPUT_DEVICE_CHANGE, WM_KEYDOWN,
-    WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN, WM_MBUTTONUP,
-    WM_MENUCHAR, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCACTIVATE, WM_NCCALCSIZE,
-    WM_NCCREATE, WM_NCDESTROY, WM_NCLBUTTONDOWN, WM_PAINT, WM_POINTERDOWN, WM_POINTERUP,
-    WM_POINTERUPDATE, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS, WM_SETTINGCHANGE,
-    WM_SIZE, WM_SIZING, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TOUCH, WM_WINDOWPOSCHANGED,
-    WM_WINDOWPOSCHANGING, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_OVERLAPPED, WS_POPUP, WS_VISIBLE,
+    WM_KEYUP, WM_KILLFOCUS, WM_LBUTTONDBLCLK, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_MBUTTONDOWN,
+    WM_MBUTTONUP, WM_MENUCHAR, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCACTIVATE,
+    WM_NCCALCSIZE, WM_NCCREATE, WM_NCDESTROY, WM_NCLBUTTONDOWN, WM_PAINT, WM_POINTERDOWN,
+    WM_POINTERUP, WM_POINTERUPDATE, WM_RBUTTONDOWN, WM_RBUTTONUP, WM_SETCURSOR, WM_SETFOCUS,
+    WM_SETTINGCHANGE, WM_SIZE, WM_SIZING, WM_SYSCOMMAND, WM_SYSKEYDOWN, WM_SYSKEYUP, WM_TIMER,
+    WM_TOUCH, WM_WINDOWPOSCHANGED, WM_WINDOWPOSCHANGING, WM_XBUTTONDOWN, WM_XBUTTONUP, WNDCLASSEXW,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT, WS_OVERLAPPED, WS_POPUP,
+    WS_VISIBLE,
 };
 
 use crate::dpi::{PhysicalPosition, PhysicalSize};
@@ -117,6 +118,7 @@ pub(crate) struct UserEventPlaceholder;
 
 pub(crate) struct WindowData {
     pub window_state: Arc<Mutex<WindowState>>,
+    pub touchpad: RefCell<super::touchpad::Touchpad>,
     pub event_loop_runner: EventLoopRunnerShared<UserEventPlaceholder>,
     pub key_event_builder: KeyEventBuilder,
     pub _file_drop_handler: Option<FileDropHandler>,
@@ -403,18 +405,27 @@ impl<T: 'static> EventLoop<T> {
         // is the simplest way avoid uninitialized memory in Rust
         let mut msg: MSG = unsafe { mem::zeroed() };
 
+        // `PeekMessageW` normally returns `WM_TIMER` only after other queued messages, including
+        // `WM_PAINT`. A continuously redrawing application can therefore starve the timer used
+        // to process native Precision Touchpad inertia. Check for timers before each normal
+        // message so a flick keeps moving during redraw.
         loop {
-            unsafe {
-                if PeekMessageW(&mut msg, 0, 0, 0, PM_REMOVE) == false.into() {
-                    break;
-                }
+            let mut has_message =
+                unsafe { PeekMessageW(&mut msg, 0, WM_TIMER, WM_TIMER, PM_REMOVE) != false.into() };
+            if !has_message {
+                has_message = unsafe { PeekMessageW(&mut msg, 0, 0, 0, PM_REMOVE) != false.into() };
+            }
+            if !has_message {
+                break;
+            }
 
-                let handled = if let Some(callback) = self.msg_hook.as_deref_mut() {
-                    callback(&mut msg as *mut _ as *mut _)
-                } else {
-                    false
-                };
-                if !handled {
+            let handled = if let Some(callback) = self.msg_hook.as_deref_mut() {
+                callback(&mut msg as *mut _ as *mut _)
+            } else {
+                false
+            };
+            if !handled {
+                unsafe {
                     TranslateMessage(&msg);
                     DispatchMessageW(&msg);
                 }
@@ -1122,6 +1133,50 @@ unsafe fn public_window_callback_inner(
 ) -> LRESULT {
     let mut result = ProcResult::DefWindowProc(wparam);
 
+    if msg == WM_TIMER {
+        if let Some(events) = userdata.touchpad.borrow_mut().handle_timer(wparam) {
+            update_modifiers(window, userdata);
+            for event in events {
+                userdata.send_event(Event::WindowEvent {
+                    window_id: RootWindowId(WindowId(window)),
+                    event,
+                });
+            }
+            return 0;
+        }
+    }
+
+    if matches!(msg, WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP) {
+        if let Some(events) =
+            userdata.touchpad.borrow_mut().handle_pointer_message(window, msg, wparam)
+        {
+            update_modifiers(window, userdata);
+            for event in events {
+                userdata.send_event(Event::WindowEvent {
+                    window_id: RootWindowId(WindowId(window)),
+                    event,
+                });
+            }
+            return 0;
+        }
+    }
+
+    if matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK)
+        && userdata.touchpad.borrow().should_suppress_primary_click()
+    {
+        return 0;
+    }
+
+    if matches!(msg, WM_MOUSEWHEEL | WM_MOUSEHWHEEL) {
+        update_modifiers(window, userdata);
+        for event in userdata.touchpad.borrow_mut().cancel_for_mouse_wheel() {
+            userdata.send_event(Event::WindowEvent {
+                window_id: RootWindowId(WindowId(window)),
+                event,
+            });
+        }
+    }
+
     // Send new modifiers before sending key events.
     let mods_changed_callback = || match msg {
         WM_KEYDOWN | WM_SYSKEYDOWN | WM_KEYUP | WM_SYSKEYUP => {
@@ -1742,6 +1797,7 @@ unsafe fn public_window_callback_inner(
                     device_id: DEVICE_ID,
                     delta: LineDelta(0.0, value),
                     phase: TouchPhase::Moved,
+                    source: userdata.touchpad.borrow().mouse_wheel_source(),
                 },
             });
 
@@ -1762,6 +1818,7 @@ unsafe fn public_window_callback_inner(
                     device_id: DEVICE_ID,
                     delta: LineDelta(value, 0.0),
                     phase: TouchPhase::Moved,
+                    source: userdata.touchpad.borrow().mouse_wheel_source(),
                 },
             });
 
