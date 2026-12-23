@@ -51,6 +51,7 @@ changelog entry.
 - Add `Ime::DeleteSurrounding`, implemented on macOS, for input that replaces text before the cursor.
 - On macOS, with `macos-quit-as-close`, add `take_quit_request` to tell a Quit from a window's close button, including a Quit that arrived while no event loop ran.
 - On macOS, with `macos-quit-as-close`, keep a quit Apple Event's sender waiting for the application's answer instead of replying "User canceled" (-128) at once, and add `reply_to_quit_request` to decline it.
+- On Windows, add `WindowAttributesExtWindows::with_composited_fullscreen` to keep a borderless fullscreen window composed by DWM, which avoids a black frame on some graphics drivers as it enters or leaves fullscreen.
 
 ### Fixed
 
