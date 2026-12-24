@@ -4,10 +4,13 @@
 //! Interaction Context path is available. That leaves the ordinary wheel path
 //! intact on older Windows versions and systems with missing entry points.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::ffi::c_void;
 use std::marker::PhantomData;
 use std::panic::AssertUnwindSafe;
 use std::rc::Rc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use windows_sys::Win32::Foundation::{BOOL, HMODULE, HWND};
@@ -34,7 +37,8 @@ use windows_sys::Win32::UI::InteractionContext::{
     INTERACTION_FLAG_INERTIA, INTERACTION_ID_MANIPULATION,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    KillTimer, SetTimer, PT_TOUCHPAD, WM_POINTERDOWN, WM_POINTERUP, WM_POINTERUPDATE,
+    KillTimer, PostMessageW, RegisterWindowMessageW, SetTimer, PT_TOUCHPAD, WM_POINTERDOWN,
+    WM_POINTERUP, WM_POINTERUPDATE,
 };
 
 use crate::dpi::PhysicalPosition;
@@ -74,6 +78,48 @@ const PROCESS_POINTER_FRAMES2_ORDINAL: usize = 2507;
 const INERTIA_TIMER_INTERVAL_MS: u32 = 15;
 const MAX_POINTER_INFO_COUNT: usize = 16_384;
 const WINDOWS_PATH_BUFFER_LEN: usize = 32_768;
+
+static NEXT_INERTIA_TIMER_ID: AtomicUsize = AtomicUsize::new(1);
+
+thread_local! {
+    static INERTIA_TIMER_WINDOWS: RefCell<HashMap<usize, HWND>> = RefCell::new(HashMap::new());
+}
+
+fn next_inertia_timer_id() -> usize {
+    loop {
+        let id = NEXT_INERTIA_TIMER_ID.fetch_add(1, Ordering::Relaxed);
+        if id != 0 {
+            return id;
+        }
+    }
+}
+
+pub(super) fn inertia_timer_message() -> u32 {
+    static MESSAGE: OnceLock<u32> = OnceLock::new();
+    *MESSAGE.get_or_init(|| {
+        let name = "winit.windows.precision-touchpad-inertia.v1"
+            .encode_utf16()
+            .chain(Some(0))
+            .collect::<Vec<_>>();
+        unsafe { RegisterWindowMessageW(name.as_ptr()) }
+    })
+}
+
+/// Routes a private event-loop timer tick to the window that owns its
+/// Interaction Context. The registered message avoids consuming an
+/// application-defined WM_TIMER from the public window.
+pub(super) fn route_inertia_timer(timer_id: usize) {
+    let window =
+        INERTIA_TIMER_WINDOWS.with(|windows| windows.try_borrow().ok()?.get(&timer_id).copied());
+    let Some(window) = window else {
+        return;
+    };
+
+    let message = inertia_timer_message();
+    if message != 0 {
+        unsafe { PostMessageW(window, message, timer_id, 0) };
+    }
+}
 
 type RegisterTouchpadCapableWindow = unsafe extern "system" fn(HWND, BOOL) -> BOOL;
 type RegisterTouchpadCapableThread = unsafe extern "system" fn(BOOL) -> BOOL;
@@ -116,8 +162,8 @@ struct InteractionFunctions {
 
 /// Touchpad input state for one native window.
 ///
-/// The pointer is deliberately tied to its creating thread because Windows
-/// sends pointer and timer messages to the owning window's UI thread.
+/// The state is deliberately tied to its creating thread because Windows sends
+/// pointer and timer messages to the owning event-loop thread.
 pub(super) struct Touchpad {
     hwnd: HWND,
     register_window: Option<RegisterTouchpadCapableWindow>,
@@ -161,14 +207,18 @@ pub(super) enum PointerMessageResult {
 impl Touchpad {
     /// Registers `hwnd` when the full native path is available. Otherwise it
     /// returns an inert value so the caller can keep normal wheel handling.
-    pub(super) fn new(hwnd: HWND) -> Self {
+    pub(super) fn new(hwnd: HWND, timer_target_hwnd: HWND) -> Self {
         let get_pointer_type = get_pointer_type_lookup();
-        Self::try_new(hwnd, get_pointer_type)
-            .unwrap_or_else(|| Self::disabled(hwnd, get_pointer_type))
+        Self::try_new(hwnd, timer_target_hwnd, get_pointer_type)
+            .unwrap_or_else(|| Self::disabled(hwnd, timer_target_hwnd, get_pointer_type))
     }
 
-    fn try_new(hwnd: HWND, get_pointer_type: Option<GetPointerType>) -> Option<Self> {
-        if hwnd == 0 {
+    fn try_new(
+        hwnd: HWND,
+        timer_target_hwnd: HWND,
+        get_pointer_type: Option<GetPointerType>,
+    ) -> Option<Self> {
+        if hwnd == 0 || timer_target_hwnd == 0 {
             return None;
         }
 
@@ -181,6 +231,7 @@ impl Touchpad {
 
         let output = Arc::new(Mutex::new(InteractionOutput {
             hwnd,
+            timer_target_hwnd,
             report_inertia: Some(interaction.report_inertia),
             ..Default::default()
         }));
@@ -264,7 +315,11 @@ impl Touchpad {
         })
     }
 
-    fn disabled(hwnd: HWND, get_pointer_type: Option<GetPointerType>) -> Self {
+    fn disabled(
+        hwnd: HWND,
+        timer_target_hwnd: HWND,
+        get_pointer_type: Option<GetPointerType>,
+    ) -> Self {
         Self {
             hwnd,
             register_window: None,
@@ -274,7 +329,11 @@ impl Touchpad {
             skip_pointer_frame_messages: None,
             interaction: None,
             context: 0,
-            output: Arc::new(Mutex::new(InteractionOutput { hwnd, ..Default::default() })),
+            output: Arc::new(Mutex::new(InteractionOutput {
+                hwnd,
+                timer_target_hwnd,
+                ..Default::default()
+            })),
             fingers: FingerScrollState::default(),
             suppressed_primary_click: SuppressedPrimaryClick::default(),
             registered: false,
@@ -605,6 +664,7 @@ fn momentum_event(delta: PhysicalPosition<f64>, phase: TouchPhase) -> WindowEven
 #[derive(Default)]
 struct InteractionOutput {
     hwnd: HWND,
+    timer_target_hwnd: HWND,
     report_inertia: Option<ReportWindowContentInertia>,
     events: Vec<WindowEvent>,
     finger_active: bool,
@@ -688,9 +748,17 @@ impl InteractionOutput {
             && self.inertia_timer == 0
             && !self.inertia_timer_failed
         {
-            // Asking Windows for an ID avoids replacing an application's timer
-            // on this HWND. Keep the returned ID for matching and cleanup.
-            let timer = unsafe { SetTimer(self.hwnd, 0, INERTIA_TIMER_INTERVAL_MS, None) };
+            // The timer is installed on Winit's private event-loop window so
+            // it cannot replace an application timer on the public window.
+            // WM_TIMER carries nIDEvent, so retain and route this exact ID.
+            let timer_id = next_inertia_timer_id();
+            let timer = if inertia_timer_message() != 0 {
+                unsafe {
+                    SetTimer(self.timer_target_hwnd, timer_id, INERTIA_TIMER_INTERVAL_MS, None)
+                }
+            } else {
+                0
+            };
             if timer == 0 {
                 self.inertia_timer_failed = true;
                 if self.momentum_active {
@@ -698,7 +766,10 @@ impl InteractionOutput {
                     self.momentum_active = false;
                 }
             } else {
-                self.inertia_timer = timer;
+                self.inertia_timer = timer_id;
+                INERTIA_TIMER_WINDOWS.with(|windows| {
+                    windows.borrow_mut().insert(timer_id, self.hwnd);
+                });
                 if let Some(report_inertia) = self.report_inertia {
                     let _ = unsafe { report_inertia(self.hwnd, 1) };
                 }
@@ -728,8 +799,11 @@ impl InteractionOutput {
 
     fn stop_inertia_reporting(&mut self) {
         if self.inertia_timer != 0 {
+            INERTIA_TIMER_WINDOWS.with(|windows| {
+                windows.borrow_mut().remove(&self.inertia_timer);
+            });
             unsafe {
-                let _ = KillTimer(self.hwnd, self.inertia_timer);
+                let _ = KillTimer(self.timer_target_hwnd, self.inertia_timer);
                 if let Some(report_inertia) = self.report_inertia {
                     let _ = report_inertia(self.hwnd, 0);
                 }
@@ -930,10 +1004,27 @@ fn interaction_functions_lookup() -> Option<InteractionFunctions> {
 #[cfg(test)]
 mod tests {
     use super::{
-        scroll_source_for_device_type, should_suppress_primary_click_for,
-        wide_paths_equal_ignore_ascii_case, FingerScrollState, InteractionOutput, PhysicalPosition,
-        SuppressedPrimaryClick, TouchPhase,
+        inertia_timer_message, next_inertia_timer_id, scroll_source_for_device_type,
+        should_suppress_primary_click_for, wide_paths_equal_ignore_ascii_case, FingerScrollState,
+        InteractionOutput, PhysicalPosition, SuppressedPrimaryClick, TouchPhase,
     };
+
+    #[test]
+    fn inertia_timer_message_is_registered_and_stable() {
+        let message = inertia_timer_message();
+        assert_ne!(message, 0);
+        assert_eq!(inertia_timer_message(), message);
+    }
+
+    #[test]
+    fn inertia_timer_ids_are_nonzero_and_unique() {
+        let first = next_inertia_timer_id();
+        let second = next_inertia_timer_id();
+
+        assert_ne!(first, 0);
+        assert_ne!(second, 0);
+        assert_ne!(first, second);
+    }
 
     fn pointer_info(flags: u32) -> super::POINTER_TOUCH_INFO {
         let mut info: super::POINTER_TOUCH_INFO = unsafe { std::mem::zeroed() };

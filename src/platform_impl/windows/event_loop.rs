@@ -1142,7 +1142,7 @@ unsafe fn public_window_callback_inner(
 ) -> LRESULT {
     let mut result = ProcResult::DefWindowProc(wparam);
 
-    if msg == WM_TIMER {
+    if msg == super::touchpad::inertia_timer_message() {
         let events = userdata.touchpad.borrow_mut().handle_timer(wparam);
         if let Some(events) = events {
             update_modifiers(window, userdata);
@@ -2608,6 +2608,10 @@ unsafe extern "system" fn thread_event_target_callback(
         _ if msg == EXEC_MSG_ID.get() => {
             let mut function: ThreadExecFn = unsafe { Box::from_raw(wparam as *mut _) };
             function();
+            0
+        },
+        WM_TIMER => {
+            super::touchpad::route_inertia_timer(wparam);
             0
         },
         _ => unsafe { DefWindowProcW(window, msg, wparam, lparam) },
