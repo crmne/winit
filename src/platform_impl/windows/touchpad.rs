@@ -11,7 +11,11 @@ use std::rc::Rc;
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use windows_sys::Win32::Foundation::{BOOL, HMODULE, HWND};
-use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
+use windows_sys::Win32::System::LibraryLoader::{
+    GetModuleFileNameW, GetModuleHandleW, GetProcAddress, LoadLibraryExW,
+    LOAD_LIBRARY_SEARCH_SYSTEM32,
+};
+use windows_sys::Win32::System::SystemInformation::GetSystemDirectoryW;
 use windows_sys::Win32::UI::Controls::{POINTER_TYPE_INFO, POINTER_TYPE_INFO_0};
 use windows_sys::Win32::UI::Input::Pointer::{
     POINTER_FLAG_CANCELED, POINTER_FLAG_INCONTACT, POINTER_FLAG_UP, POINTER_TOUCH_INFO,
@@ -67,9 +71,9 @@ const POINTER_FRAME_HISTORY_ORDINAL: usize = 2694;
 const REGISTER_TOUCHPAD_WINDOW_ORDINAL: usize = 2689;
 const REGISTER_TOUCHPAD_THREAD_ORDINAL: usize = 2688;
 const PROCESS_POINTER_FRAMES2_ORDINAL: usize = 2507;
-const INERTIA_TIMER_ID: usize = 0x5749_4e49;
 const INERTIA_TIMER_INTERVAL_MS: u32 = 15;
 const MAX_POINTER_INFO_COUNT: usize = 16_384;
+const WINDOWS_PATH_BUFFER_LEN: usize = 32_768;
 
 type RegisterTouchpadCapableWindow = unsafe extern "system" fn(HWND, BOOL) -> BOOL;
 type RegisterTouchpadCapableThread = unsafe extern "system" fn(BOOL) -> BOOL;
@@ -125,25 +129,52 @@ pub(super) struct Touchpad {
     context: HINTERACTIONCONTEXT,
     output: Arc<Mutex<InteractionOutput>>,
     fingers: FingerScrollState,
+    suppressed_primary_click: SuppressedPrimaryClick,
     registered: bool,
     _thread_bound: PhantomData<Rc<()>>,
+}
+
+#[derive(Default)]
+struct SuppressedPrimaryClick {
+    release: bool,
+}
+
+impl SuppressedPrimaryClick {
+    fn press(&mut self, suppress: bool) -> bool {
+        // A new press replaces stale state from a release that Windows did not
+        // deliver, so it cannot consume a later, unrelated release.
+        self.release = suppress;
+        suppress
+    }
+
+    fn take_release(&mut self) -> bool {
+        std::mem::take(&mut self.release)
+    }
+}
+
+pub(super) enum PointerMessageResult {
+    NotTouchpad,
+    ForwardToDefWindowProc,
+    Handled(Vec<WindowEvent>),
 }
 
 impl Touchpad {
     /// Registers `hwnd` when the full native path is available. Otherwise it
     /// returns an inert value so the caller can keep normal wheel handling.
     pub(super) fn new(hwnd: HWND) -> Self {
-        Self::try_new(hwnd).unwrap_or_else(|| Self::disabled(hwnd))
+        let get_pointer_type = get_pointer_type_lookup();
+        Self::try_new(hwnd, get_pointer_type)
+            .unwrap_or_else(|| Self::disabled(hwnd, get_pointer_type))
     }
 
-    fn try_new(hwnd: HWND) -> Option<Self> {
+    fn try_new(hwnd: HWND, get_pointer_type: Option<GetPointerType>) -> Option<Self> {
         if hwnd == 0 {
             return None;
         }
 
         let register_window = register_touchpad_window_lookup()?;
         let register_thread = register_touchpad_thread_lookup()?;
-        let get_pointer_type = get_pointer_type_lookup()?;
+        let get_pointer_type = get_pointer_type?;
         let get_pointer_frame_history = pointer_frame_history_lookup()?;
         let skip_pointer_frame_messages = (*super::util::SKIP_POINTER_FRAME_MESSAGES)?;
         let interaction = interaction_functions_lookup()?;
@@ -227,23 +258,25 @@ impl Touchpad {
             context,
             output,
             fingers: FingerScrollState::default(),
+            suppressed_primary_click: SuppressedPrimaryClick::default(),
             registered: true,
             _thread_bound: PhantomData,
         })
     }
 
-    fn disabled(hwnd: HWND) -> Self {
+    fn disabled(hwnd: HWND, get_pointer_type: Option<GetPointerType>) -> Self {
         Self {
             hwnd,
             register_window: None,
             register_thread: None,
-            get_pointer_type: None,
+            get_pointer_type,
             get_pointer_frame_history: None,
             skip_pointer_frame_messages: None,
             interaction: None,
             context: 0,
             output: Arc::new(Mutex::new(InteractionOutput { hwnd, ..Default::default() })),
             fingers: FingerScrollState::default(),
+            suppressed_primary_click: SuppressedPrimaryClick::default(),
             registered: false,
             _thread_bound: PhantomData,
         }
@@ -258,23 +291,29 @@ impl Touchpad {
         hwnd: HWND,
         message: u32,
         wparam: usize,
-    ) -> Option<Vec<WindowEvent>> {
+    ) -> PointerMessageResult {
         if hwnd != self.hwnd || !matches!(message, WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP)
         {
-            return None;
+            return PointerMessageResult::NotTouchpad;
         }
 
-        let get_pointer_type = self.get_pointer_type?;
-        let get_pointer_frame_history = self.get_pointer_frame_history?;
-        let interaction = self.interaction?;
+        let Some(get_pointer_type) = self.get_pointer_type else {
+            return PointerMessageResult::NotTouchpad;
+        };
 
         let pointer_id = (wparam as u32) & 0xffff;
         let mut pointer_type = 0;
         if unsafe { get_pointer_type(pointer_id, &mut pointer_type) } == 0
             || pointer_type != PT_TOUCHPAD
         {
-            return None;
+            return PointerMessageResult::NotTouchpad;
         }
+
+        let (Some(get_pointer_frame_history), Some(interaction)) =
+            (self.get_pointer_frame_history, self.interaction)
+        else {
+            return PointerMessageResult::ForwardToDefWindowProc;
+        };
 
         let mut frame_count = 0;
         let mut pointer_count = 0;
@@ -289,14 +328,14 @@ impl Touchpad {
             || frame_count == 0
             || pointer_count == 0
         {
-            return Some(self.cancel_pointer_frame(pointer_id));
+            return PointerMessageResult::Handled(self.cancel_pointer_frame(pointer_id));
         }
 
         let Some(info_count) = (frame_count as usize).checked_mul(pointer_count as usize) else {
-            return Some(self.cancel_pointer_frame(pointer_id));
+            return PointerMessageResult::Handled(self.cancel_pointer_frame(pointer_id));
         };
         if info_count > MAX_POINTER_INFO_COUNT {
-            return Some(self.cancel_pointer_frame(pointer_id));
+            return PointerMessageResult::Handled(self.cancel_pointer_frame(pointer_id));
         }
 
         let mut touch_infos: Vec<POINTER_TOUCH_INFO> =
@@ -312,15 +351,15 @@ impl Touchpad {
             )
         } == 0
         {
-            return Some(self.cancel_pointer_frame(pointer_id));
+            return PointerMessageResult::Handled(self.cancel_pointer_frame(pointer_id));
         }
         let actual_info_count =
             (actual_frame_count as usize).checked_mul(actual_pointer_count as usize);
         let Some(actual_info_count) = actual_info_count else {
-            return Some(self.cancel_pointer_frame(pointer_id));
+            return PointerMessageResult::Handled(self.cancel_pointer_frame(pointer_id));
         };
         if actual_info_count != touch_infos.len() || actual_pointer_count == 0 {
-            return Some(self.cancel_pointer_frame(pointer_id));
+            return PointerMessageResult::Handled(self.cancel_pointer_frame(pointer_id));
         }
 
         // The history includes frames that remain queued as individual pointer
@@ -361,7 +400,7 @@ impl Touchpad {
         }
         events.extend(self.take_interaction_events());
 
-        Some(events)
+        PointerMessageResult::Handled(events)
     }
 
     /// Processes one timer message if it belongs to this window's inertia
@@ -397,8 +436,17 @@ impl Touchpad {
 
     /// Returns true while two or more touchpad contacts are down, allowing the
     /// window procedure to suppress the synthetic primary click for gestures.
-    pub(super) fn should_suppress_primary_click(&self) -> bool {
-        should_suppress_primary_click_for(current_input_device_type(), self.contact_count())
+    pub(super) fn should_suppress_primary_click(&mut self) -> bool {
+        self.suppressed_primary_click.press(should_suppress_primary_click_for(
+            current_input_device_type(),
+            self.contact_count(),
+        ))
+    }
+
+    /// Consumes the release paired with a synthetic primary press that was
+    /// suppressed for a multi-contact touchpad gesture.
+    pub(super) fn take_suppressed_primary_click_release(&mut self) -> bool {
+        self.suppressed_primary_click.take_release()
     }
 
     /// Stops pending touchpad inertia when wheel input takes over.
@@ -640,8 +688,9 @@ impl InteractionOutput {
             && self.inertia_timer == 0
             && !self.inertia_timer_failed
         {
-            let timer =
-                unsafe { SetTimer(self.hwnd, INERTIA_TIMER_ID, INERTIA_TIMER_INTERVAL_MS, None) };
+            // Asking Windows for an ID avoids replacing an application's timer
+            // on this HWND. Keep the returned ID for matching and cleanup.
+            let timer = unsafe { SetTimer(self.hwnd, 0, INERTIA_TIMER_INTERVAL_MS, None) };
             if timer == 0 {
                 self.inertia_timer_failed = true;
                 if self.momentum_active {
@@ -717,18 +766,70 @@ fn user32_module() -> Option<HMODULE> {
 
 fn ninput_module() -> Option<HMODULE> {
     static NINPUT: OnceLock<usize> = OnceLock::new();
-    // The loaded system DLL remains mapped for the process lifetime so the
-    // cached optional function pointers stay valid.
+    // Use the absolute System32 path so a same-named DLL from the current
+    // directory or another application-controlled search location cannot be
+    // loaded. The module remains mapped for the process lifetime so the cached
+    // optional function pointers stay valid.
     let address = *NINPUT.get_or_init(|| {
-        let module = unsafe { GetModuleHandleW(NINPUT_DLL.as_ptr()) };
-        if module != 0 {
-            module as usize
-        } else {
-            let module = unsafe { LoadLibraryW(NINPUT_DLL.as_ptr()) };
-            module as usize
+        let mut system_directory = vec![0; WINDOWS_PATH_BUFFER_LEN];
+        let system_directory_len = unsafe {
+            GetSystemDirectoryW(system_directory.as_mut_ptr(), system_directory.len() as u32)
+        } as usize;
+        if system_directory_len == 0 || system_directory_len >= system_directory.len() {
+            return 0;
         }
+
+        let mut expected_path = system_directory[..system_directory_len].to_vec();
+        if !matches!(expected_path.last(), Some(value) if *value == b'\\' as u16 || *value == b'/' as u16)
+        {
+            expected_path.push(b'\\' as u16);
+        }
+        expected_path.extend_from_slice(NINPUT_DLL);
+
+        let module = unsafe {
+            LoadLibraryExW(expected_path.as_ptr(), 0, LOAD_LIBRARY_SEARCH_SYSTEM32)
+        };
+        if module == 0 {
+            return 0;
+        }
+
+        // Verify what the loader returned as well as constraining its search.
+        // This rejects a same-basename module already present in the process
+        // if the loader resolves the request to that existing mapping.
+        let mut loaded_path = vec![0; WINDOWS_PATH_BUFFER_LEN];
+        let loaded_path_len = unsafe {
+            GetModuleFileNameW(module, loaded_path.as_mut_ptr(), loaded_path.len() as u32)
+        } as usize;
+        let expected_path = &expected_path[..expected_path.len() - 1];
+        if loaded_path_len == 0
+            || loaded_path_len >= loaded_path.len()
+            || !wide_paths_equal_ignore_ascii_case(
+                &loaded_path[..loaded_path_len],
+                expected_path,
+            )
+        {
+            return 0;
+        }
+
+        module as usize
     });
     (address != 0).then_some(address as HMODULE)
+}
+
+fn wide_paths_equal_ignore_ascii_case(left: &[u16], right: &[u16]) -> bool {
+    fn fold_ascii_case(value: u16) -> u16 {
+        if (b'A' as u16..=b'Z' as u16).contains(&value) {
+            value + (b'a' - b'A') as u16
+        } else {
+            value
+        }
+    }
+
+    left.len() == right.len()
+        && left
+            .iter()
+            .zip(right)
+            .all(|(left, right)| fold_ascii_case(*left) == fold_ascii_case(*right))
 }
 
 type UntypedProc = unsafe extern "system" fn() -> isize;
@@ -829,8 +930,9 @@ fn interaction_functions_lookup() -> Option<InteractionFunctions> {
 #[cfg(test)]
 mod tests {
     use super::{
-        scroll_source_for_device_type, should_suppress_primary_click_for, FingerScrollState,
-        InteractionOutput, PhysicalPosition, TouchPhase,
+        scroll_source_for_device_type, should_suppress_primary_click_for,
+        wide_paths_equal_ignore_ascii_case, FingerScrollState, InteractionOutput, PhysicalPosition,
+        SuppressedPrimaryClick, TouchPhase,
     };
 
     fn pointer_info(flags: u32) -> super::POINTER_TOUCH_INFO {
@@ -977,6 +1079,31 @@ mod tests {
         assert!(!should_suppress_primary_click_for(Some(super::IMDT_TOUCHPAD), Some(1)));
         assert!(!should_suppress_primary_click_for(Some(super::IMDT_MOUSE), Some(2)));
         assert!(!should_suppress_primary_click_for(None, Some(2)));
+    }
+
+    #[test]
+    fn suppressed_primary_press_consumes_its_release_and_new_press_resets_state() {
+        let mut click = SuppressedPrimaryClick::default();
+
+        assert!(click.press(true));
+        assert!(click.take_release());
+        assert!(!click.take_release());
+
+        assert!(click.press(true));
+        assert!(!click.press(false));
+        assert!(!click.take_release());
+    }
+
+    #[test]
+    fn system_module_path_comparison_is_case_insensitive_but_exact() {
+        assert!(wide_paths_equal_ignore_ascii_case(
+            &[b'C' as u16, b':' as u16, b'\\' as u16, b'W' as u16],
+            &[b'c' as u16, b':' as u16, b'\\' as u16, b'w' as u16],
+        ));
+        assert!(!wide_paths_equal_ignore_ascii_case(
+            &[b'C' as u16, b':' as u16, b'\\' as u16, b'W' as u16],
+            &[b'C' as u16, b':' as u16, b'\\' as u16, b'X' as u16],
+        ));
     }
 
     #[test]

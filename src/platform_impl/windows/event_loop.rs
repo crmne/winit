@@ -409,12 +409,21 @@ impl<T: 'static> EventLoop<T> {
         // `WM_PAINT`. A continuously redrawing application can therefore starve the timer used
         // to process native Precision Touchpad inertia. Check for timers before each normal
         // message so a flick keeps moving during redraw.
+        let mut prioritize_timer = true;
         loop {
-            let mut has_message =
-                unsafe { PeekMessageW(&mut msg, 0, WM_TIMER, WM_TIMER, PM_REMOVE) != false.into() };
-            if !has_message {
-                has_message = unsafe { PeekMessageW(&mut msg, 0, 0, 0, PM_REMOVE) != false.into() };
-            }
+            let timer_message = prioritize_timer
+                && unsafe {
+                    PeekMessageW(&mut msg, 0, WM_TIMER, WM_TIMER, PM_REMOVE) != false.into()
+                };
+            let has_message = if timer_message {
+                prioritize_timer = false;
+                true
+            } else {
+                // After at most one prioritized timer, give the unfiltered
+                // queue a turn so an active timer cannot starve input or paint.
+                prioritize_timer = true;
+                unsafe { PeekMessageW(&mut msg, 0, 0, 0, PM_REMOVE) != false.into() }
+            };
             if !has_message {
                 break;
             }
@@ -1134,7 +1143,8 @@ unsafe fn public_window_callback_inner(
     let mut result = ProcResult::DefWindowProc(wparam);
 
     if msg == WM_TIMER {
-        if let Some(events) = userdata.touchpad.borrow_mut().handle_timer(wparam) {
+        let events = userdata.touchpad.borrow_mut().handle_timer(wparam);
+        if let Some(events) = events {
             update_modifiers(window, userdata);
             for event in events {
                 userdata.send_event(Event::WindowEvent {
@@ -1147,29 +1157,41 @@ unsafe fn public_window_callback_inner(
     }
 
     if matches!(msg, WM_POINTERDOWN | WM_POINTERUPDATE | WM_POINTERUP) {
-        if let Some(events) =
-            userdata.touchpad.borrow_mut().handle_pointer_message(window, msg, wparam)
-        {
-            update_modifiers(window, userdata);
-            for event in events {
-                userdata.send_event(Event::WindowEvent {
-                    window_id: RootWindowId(WindowId(window)),
-                    event,
-                });
-            }
-            return 0;
+        let pointer_result =
+            userdata.touchpad.borrow_mut().handle_pointer_message(window, msg, wparam);
+        match pointer_result {
+            super::touchpad::PointerMessageResult::NotTouchpad => {},
+            super::touchpad::PointerMessageResult::ForwardToDefWindowProc => {
+                return unsafe { DefWindowProcW(window, msg, wparam, lparam) };
+            },
+            super::touchpad::PointerMessageResult::Handled(events) => {
+                update_modifiers(window, userdata);
+                for event in events {
+                    userdata.send_event(Event::WindowEvent {
+                        window_id: RootWindowId(WindowId(window)),
+                        event,
+                    });
+                }
+                return 0;
+            },
         }
     }
 
+    if msg == WM_LBUTTONUP && userdata.touchpad.borrow_mut().take_suppressed_primary_click_release()
+    {
+        return 0;
+    }
+
     if matches!(msg, WM_LBUTTONDOWN | WM_LBUTTONDBLCLK)
-        && userdata.touchpad.borrow().should_suppress_primary_click()
+        && userdata.touchpad.borrow_mut().should_suppress_primary_click()
     {
         return 0;
     }
 
     if matches!(msg, WM_MOUSEWHEEL | WM_MOUSEHWHEEL) {
         update_modifiers(window, userdata);
-        for event in userdata.touchpad.borrow_mut().cancel_for_mouse_wheel() {
+        let events = userdata.touchpad.borrow_mut().cancel_for_mouse_wheel();
+        for event in events {
             userdata.send_event(Event::WindowEvent {
                 window_id: RootWindowId(WindowId(window)),
                 event,
@@ -1790,6 +1812,7 @@ unsafe fn public_window_callback_inner(
             let value = value as f32 / WHEEL_DELTA as f32;
 
             update_modifiers(window, userdata);
+            let source = userdata.touchpad.borrow().mouse_wheel_source();
 
             userdata.send_event(Event::WindowEvent {
                 window_id: RootWindowId(WindowId(window)),
@@ -1797,7 +1820,7 @@ unsafe fn public_window_callback_inner(
                     device_id: DEVICE_ID,
                     delta: LineDelta(0.0, value),
                     phase: TouchPhase::Moved,
-                    source: userdata.touchpad.borrow().mouse_wheel_source(),
+                    source,
                 },
             });
 
@@ -1811,6 +1834,7 @@ unsafe fn public_window_callback_inner(
             let value = -value as f32 / WHEEL_DELTA as f32; // NOTE: inverted! See https://github.com/rust-windowing/winit/pull/2105/
 
             update_modifiers(window, userdata);
+            let source = userdata.touchpad.borrow().mouse_wheel_source();
 
             userdata.send_event(Event::WindowEvent {
                 window_id: RootWindowId(WindowId(window)),
@@ -1818,7 +1842,7 @@ unsafe fn public_window_callback_inner(
                     device_id: DEVICE_ID,
                     delta: LineDelta(value, 0.0),
                     phase: TouchPhase::Moved,
-                    source: userdata.touchpad.borrow().mouse_wheel_source(),
+                    source,
                 },
             });
 
@@ -2366,12 +2390,11 @@ unsafe fn public_window_callback_inner(
                 }
             }
 
-            let new_outer_rect: RECT;
-            if dragging_window {
+            let new_outer_rect: RECT = if dragging_window {
                 // Windows 11 24H2 can repeatedly move a conservatively adjusted rectangle back
                 // to the old monitor while a window crosses a mixed-DPI boundary. Applying the
                 // system-provided rectangle during the live move avoids that feedback loop.
-                new_outer_rect = suggested_rect;
+                suggested_rect
             } else {
                 let suggested_ul =
                     (suggested_rect.left + margin_left, suggested_rect.top + margin_top);
@@ -2392,7 +2415,7 @@ unsafe fn public_window_callback_inner(
                 let new_dpi_monitor = unsafe { MonitorFromWindow(window, MONITOR_DEFAULTTONULL) };
                 let conservative_rect_monitor =
                     unsafe { MonitorFromRect(&conservative_rect, MONITOR_DEFAULTTONULL) };
-                new_outer_rect = if conservative_rect_monitor == new_dpi_monitor {
+                if conservative_rect_monitor == new_dpi_monitor {
                     conservative_rect
                 } else {
                     let get_monitor_rect = |monitor| {
@@ -2445,8 +2468,8 @@ unsafe fn public_window_callback_inner(
                     }
 
                     conservative_rect
-                };
-            }
+                }
+            };
 
             unsafe {
                 SetWindowPos(
