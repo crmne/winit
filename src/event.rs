@@ -183,6 +183,8 @@ pub enum WindowEvent {
     ///
     /// When the user hovers multiple files at once, this event will be emitted for each file
     /// separately.
+    ///
+    /// On Wayland and X11, [`WindowEvent::CursorMoved`] reports where the files are meanwhile.
     HoveredFile(PathBuf),
 
     /// A file was hovered, but has exited the window.
