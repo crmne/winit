@@ -577,13 +577,18 @@ impl EventProcessor {
         }
 
         if xev.message_type == atoms[XdndLeave] as c_ulong {
+            // Set only by an accepted `XdndPosition`, so a drag without files, which never moved
+            // the cursor, does not take it away either.
+            let moved_cursor = self.dnd.source_window.is_some();
             self.dnd.reset();
             let event = Event::WindowEvent { window_id, event: WindowEvent::HoveredFileCancelled };
             callback(&self.target, event);
-            let device_id = mkdid(util::VIRTUAL_CORE_POINTER);
-            let event =
-                Event::WindowEvent { window_id, event: WindowEvent::CursorLeft { device_id } };
-            callback(&self.target, event);
+            if moved_cursor {
+                let device_id = mkdid(util::VIRTUAL_CORE_POINTER);
+                let event =
+                    Event::WindowEvent { window_id, event: WindowEvent::CursorLeft { device_id } };
+                callback(&self.target, event);
+            }
         }
     }
 
