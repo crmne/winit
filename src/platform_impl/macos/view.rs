@@ -27,8 +27,8 @@ use super::window::WinitWindow;
 use super::DEVICE_ID;
 use crate::dpi::{LogicalPosition, LogicalSize};
 use crate::event::{
-    DeviceEvent, ElementState, Ime, KeyEvent, Modifiers, MouseButton, MouseScrollDelta, TouchPhase,
-    WindowEvent,
+    DeviceEvent, ElementState, Ime, KeyEvent, Modifiers, MouseButton, MouseScrollDelta,
+    ScrollSource, TouchPhase, WindowEvent,
 };
 use crate::keyboard::{Key, KeyCode, KeyLocation, ModifiersState, NamedKey};
 use crate::platform::macos::OptionAsAlt;
@@ -889,19 +889,30 @@ declare_class!(
                 }
             };
 
+            let momentum_phase = unsafe { event.momentumPhase() };
+            let touch_phase = unsafe { event.phase() };
+
             // The "momentum phase," if any, has higher priority than touch phase (the two should
             // be mutually exclusive anyhow, which is why the API is rather incoherent). If no momentum
             // phase is recorded (or rather, the started/ended cases of the momentum phase) then we
             // report the touch phase.
             #[allow(non_upper_case_globals)]
-            let phase = match unsafe { event.momentumPhase() } {
+            let phase = match momentum_phase {
                 NSEventPhase::MayBegin | NSEventPhase::Began => TouchPhase::Started,
                 NSEventPhase::Ended | NSEventPhase::Cancelled => TouchPhase::Ended,
-                _ => match unsafe { event.phase() } {
+                _ => match touch_phase {
                     NSEventPhase::MayBegin | NSEventPhase::Began => TouchPhase::Started,
                     NSEventPhase::Ended | NSEventPhase::Cancelled => TouchPhase::Ended,
                     _ => TouchPhase::Moved,
                 },
+            };
+
+            let source = if momentum_phase != NSEventPhase::None {
+                ScrollSource::Momentum
+            } else if touch_phase != NSEventPhase::None {
+                ScrollSource::Finger
+            } else {
+                ScrollSource::Wheel
             };
 
             self.update_modifiers(event, false);
@@ -911,6 +922,7 @@ declare_class!(
                 device_id: DEVICE_ID,
                 delta,
                 phase,
+                source,
             });
         }
 

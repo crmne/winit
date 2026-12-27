@@ -42,6 +42,8 @@ changelog entry.
 
 ### Added
 
+- Add `ScrollSource` to `WindowEvent::MouseWheel`, implemented on Windows, macOS, Wayland, and X11.
+- On Windows, emit native Precision Touchpad finger and momentum scroll events.
 - On Wayland, add `Clipboard::load_bytes` to read an offered MIME type through the window's existing data device.
 - On Wayland, emit `WindowEvent::Occluded` when the compositor suspends or resumes the window
   (xdg-shell v6 `suspended` state).
@@ -67,4 +69,5 @@ changelog entry.
   compositor added and removed while the event loop was not running no longer closes the connection.
 - On Windows, keep a window within its minimum and maximum size when the system moves it, as
   it does when the window's monitor is disconnected.
+- On Windows, prevent native Precision Touchpad inertia timers from stalling while the application redraws continuously.
 - On Windows, fix the classic title bar and border flashing over a window as it leaves fullscreen.

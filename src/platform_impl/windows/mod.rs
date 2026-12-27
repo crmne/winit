@@ -192,5 +192,6 @@ mod keyboard;
 mod keyboard_layout;
 mod monitor;
 mod raw_input;
+mod touchpad;
 mod window;
 mod window_state;
