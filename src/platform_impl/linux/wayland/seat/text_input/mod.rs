@@ -123,10 +123,25 @@ impl Dispatch<ZwpTextInputV3, TextInputData, WinitState> for TextInputState {
 
                 // Clear preedit, unless all we'll be doing next is sending a new preedit.
                 if text_input_data.pending_commit.is_some()
+                    || text_input_data.pending_delete.is_some()
                     || text_input_data.pending_preedit.is_none()
                 {
                     state.events_sink.push_window_event(
                         WindowEvent::Ime(Ime::Preedit(String::new(), None)),
+                        window_id,
+                    );
+                }
+
+                // Send `DeleteSurrounding`. The surrounding text is unknown, so bytes are sent as
+                // characters, which is exact for ASCII.
+                if let Some(DeleteSurroundingText { before, after }) =
+                    text_input_data.pending_delete.take()
+                {
+                    state.events_sink.push_window_event(
+                        WindowEvent::Ime(Ime::DeleteSurrounding {
+                            before_chars: before,
+                            after_chars: after,
+                        }),
                         window_id,
                     );
                 }
@@ -149,8 +164,11 @@ impl Dispatch<ZwpTextInputV3, TextInputData, WinitState> for TextInputState {
                     );
                 }
             },
-            TextInputEvent::DeleteSurroundingText { .. } => {
-                // Not handled.
+            TextInputEvent::DeleteSurroundingText { before_length, after_length } => {
+                text_input_data.pending_delete = Some(DeleteSurroundingText {
+                    before: before_length as usize,
+                    after: after_length as usize,
+                });
             },
             _ => {},
         }
@@ -188,6 +206,9 @@ pub struct TextInputDataInner {
 
     /// The preedit to submit on `done`.
     pending_preedit: Option<Preedit>,
+
+    /// The deletion to submit on `done`.
+    pending_delete: Option<DeleteSurroundingText>,
 }
 
 /// The state of the preedit.
@@ -195,6 +216,12 @@ struct Preedit {
     text: String,
     cursor_begin: Option<usize>,
     cursor_end: Option<usize>,
+}
+
+/// The number of bytes to delete around the cursor.
+struct DeleteSurroundingText {
+    before: usize,
+    after: usize,
 }
 
 delegate_dispatch!(WinitState: [ZwpTextInputManagerV3: GlobalData] => TextInputState);

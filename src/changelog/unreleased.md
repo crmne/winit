@@ -48,7 +48,7 @@ changelog entry.
 - On Wayland, add `WindowExtWayland::notify_presentation_paused`, which lets winit commit a
   suspended window's configures while the application isn't presenting.
 - On macOS, add the opt-in `macos-quit-as-close` feature to review native Quit requests through window close handlers and return normally from `run_app_on_demand`.
-- Add `Ime::DeleteSurrounding`, implemented on macOS, for input that replaces text before the cursor.
+- Add `Ime::DeleteSurrounding`, implemented on macOS and Wayland, for input that replaces text before the cursor.
 - On macOS, with `macos-quit-as-close`, add `take_quit_request` to tell a Quit from a window's close button, including a Quit that arrived while no event loop ran.
 - On macOS, with `macos-quit-as-close`, keep a quit Apple Event's sender waiting for the application's answer instead of replying "User canceled" (-128) at once, and add `reply_to_quit_request` to decline it.
 - On Wayland and X11, emit `WindowEvent::CursorMoved` while files are dragged over the window, and
@@ -68,3 +68,5 @@ changelog entry.
 - On Windows, keep a window within its minimum and maximum size when the system moves it, as
   it does when the window's monitor is disconnected.
 - On Windows, fix the classic title bar and border flashing over a window as it leaves fullscreen.
+- On Wayland, delete the text an input method asks to replace, so Plasma's accent popup no longer
+  leaves the held letter in front of the choice.

@@ -816,6 +816,7 @@ pub enum Ime {
     ///
     /// - **macOS:** Sent when the accent picker shown while holding a key replaces the character
     ///   that key typed.
+    /// - **Wayland:** Sent when the input method asks for it. The counts are only exact for ASCII.
     DeleteSurrounding { before_chars: usize, after_chars: usize },
 
     /// Notifies when the IME was disabled.
