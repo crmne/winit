@@ -45,13 +45,40 @@ pub struct Dnd {
     pub type_list: Option<Vec<xproto::Atom>>,
     // Populated by XdndPosition event handler
     pub source_window: Option<xproto::Window>,
+    /// The window files are over, and the source window whose end ends their drag.
+    pub watched: Option<(xproto::Window, xproto::Window)>,
     // Populated by SelectionNotify event handler (triggered by XdndPosition event handler)
     pub result: Option<Result<Vec<PathBuf>, DndDataParseError>>,
 }
 
 impl Dnd {
     pub fn new(xconn: Arc<XConnection>) -> Result<Self, X11Error> {
-        Ok(Dnd { xconn, version: None, type_list: None, source_window: None, result: None })
+        Ok(Dnd {
+            xconn,
+            version: None,
+            type_list: None,
+            source_window: None,
+            watched: None,
+            result: None,
+        })
+    }
+
+    /// Asks to be told when `source_window` is destroyed: a source that dies or gives up during the
+    /// drag may send no `XdndLeave`.
+    pub fn watch_source(&mut self, window: xproto::Window, source_window: xproto::Window) {
+        self.watched = Some((window, source_window));
+        self.select_source_events(source_window, xproto::EventMask::STRUCTURE_NOTIFY);
+    }
+
+    fn select_source_events(&self, source_window: xproto::Window, mask: xproto::EventMask) {
+        // The source may be gone already, so the reply does not matter.
+        self.xconn
+            .xcb_connection()
+            .change_window_attributes(
+                source_window,
+                &xproto::ChangeWindowAttributesAux::new().event_mask(mask),
+            )
+            .expect_then_ignore_error("Failed to select the drag source's events");
     }
 
     pub fn reset(&mut self) {
@@ -59,6 +86,10 @@ impl Dnd {
         self.type_list = None;
         self.source_window = None;
         self.result = None;
+        // `watched` stays, to tell a `DestroyNotify` already on its way from one of our windows.
+        if let Some((_, source_window)) = self.watched {
+            self.select_source_events(source_window, xproto::EventMask::NO_EVENT);
+        }
     }
 
     pub unsafe fn send_status(

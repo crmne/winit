@@ -503,6 +503,10 @@ impl EventProcessor {
                 return;
             }
 
+            // Our own window has its events selected already, and outlives the drag.
+            if self.dnd.source_window != Some(source_window) && !self.window_exists(source_window) {
+                self.dnd.watch_source(window, source_window);
+            }
             self.dnd.source_window = Some(source_window);
 
             // The source holds the pointer for the whole drag, so this is the only place the
@@ -577,18 +581,27 @@ impl EventProcessor {
         }
 
         if xev.message_type == atoms[XdndLeave] as c_ulong {
-            // Set only by an accepted `XdndPosition`, so a drag without files, which never moved
-            // the cursor, does not take it away either.
-            let moved_cursor = self.dnd.source_window.is_some();
-            self.dnd.reset();
-            let event = Event::WindowEvent { window_id, event: WindowEvent::HoveredFileCancelled };
+            self.drag_left(window, &mut callback);
+        }
+    }
+
+    /// Ends a file drag that left `window`, or whose source is gone.
+    fn drag_left<T: 'static, F>(&mut self, window: xproto::Window, mut callback: F)
+    where
+        F: FnMut(&RootAEL, Event<T>),
+    {
+        let window_id = mkwid(window);
+        // Set only by an accepted `XdndPosition`, so a drag without files, which never moved
+        // the cursor, does not take it away either.
+        let moved_cursor = self.dnd.source_window.is_some();
+        self.dnd.reset();
+        let event = Event::WindowEvent { window_id, event: WindowEvent::HoveredFileCancelled };
+        callback(&self.target, event);
+        if moved_cursor {
+            let device_id = mkdid(util::VIRTUAL_CORE_POINTER);
+            let event =
+                Event::WindowEvent { window_id, event: WindowEvent::CursorLeft { device_id } };
             callback(&self.target, event);
-            if moved_cursor {
-                let device_id = mkdid(util::VIRTUAL_CORE_POINTER);
-                let event =
-                    Event::WindowEvent { window_id, event: WindowEvent::CursorLeft { device_id } };
-                callback(&self.target, event);
-            }
         }
     }
 
@@ -839,14 +852,23 @@ impl EventProcessor {
         callback(&self.target, event);
     }
 
-    fn destroy_notify<T: 'static, F>(&self, xev: &XDestroyWindowEvent, mut callback: F)
+    fn destroy_notify<T: 'static, F>(&mut self, xev: &XDestroyWindowEvent, mut callback: F)
     where
         F: FnMut(&RootAEL, Event<T>),
     {
-        let wt = Self::window_target(&self.target);
-
         let window = xev.window as xproto::Window;
         let window_id = mkwid(window);
+
+        // A drag's source is another application's window, so nothing of ours goes with it.
+        if let Some((target, _)) = self.dnd.watched.filter(|&(_, source)| source == window) {
+            self.dnd.watched = None;
+            if self.dnd.source_window == Some(window) {
+                self.drag_left(target, callback);
+            }
+            return;
+        }
+
+        let wt = Self::window_target(&self.target);
 
         // In the event that the window's been destroyed without being dropped first, we
         // cleanup again here.
