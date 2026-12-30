@@ -68,3 +68,5 @@ changelog entry.
 - On Windows, keep a window within its minimum and maximum size when the system moves it, as
   it does when the window's monitor is disconnected.
 - On Windows, fix the classic title bar and border flashing over a window as it leaves fullscreen.
+- On X11, emit `WindowEvent::HoveredFileCancelled` when the source of a file drag goes away without
+  telling the window, as GTK 4 does when an application cancels its drag.
